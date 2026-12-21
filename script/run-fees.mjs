@@ -7,7 +7,9 @@ import {aerodromeHarvesterName, verifyAerodromeRuntime} from '../operations/aero
 import {runFeeCycle} from '../operations/fees.js';
 import { closeProvider, createRpcProvider } from '../operations/provider.js';
 import {acquireExecutionLock} from '../keeper/engine.js';
+import {installSignalCleanup} from '../operations/shutdown.js';
 const args=process.argv.slice(2),execute=args.includes('--execute');
+installSignalCleanup();
 if(args.includes('--help')) {
   console.log('Usage: npm run fees -- --config deployment.json [--execute]\nRead-only by default. RPC_URL and (for execution) KEEPER_PRIVATE_KEY. Execution permits only 31337/84532.');process.exit(0);
 }

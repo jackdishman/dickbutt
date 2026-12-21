@@ -147,7 +147,10 @@ try {
   assert.equal(record.plan.total,'807','half of the 1615 available, untouched by the bootstrap period');
   // Keeper signs batches, owner signs the root: two keys, exercised through the split-signer path.
   // Three keys: keeper signs batches, proposer bot signs the root, guardian signs nothing here.
-  const keeperArgs={dir,provider,distributor:new Contract(distributor.target,KEEPER_ABI,keeperSigner),
+  // The keeper pins the bootstrap block and the six-hour cadence in its own reviewed policy.
+  const periodPolicy={version:1,chainId:'31337',distributor:config.distributor,periodSeconds:6*3600,toleranceSeconds:3600,bootstrapBlock:boot.block.number,firstPeriodBlock:null};
+  const stateDir=path.join(output,'keeper-state');
+  const keeperArgs={dir,periodPolicy,stateDir,provider,distributor:new Contract(distributor.target,KEEPER_ABI,keeperSigner),
    ownerDistributor:new Contract(distributor.target,KEEPER_ABI,proposerSigner),ownerAddress:proposerAddress,
    config,execute:true,propose:true,signerAddress:keeperAddress,onEvent};
   const proposerArgs={...keeperArgs,distributor:new Contract(distributor.target,KEEPER_ABI,proposerSigner),
@@ -164,10 +167,13 @@ try {
   const partial=await runKeeper({...keeperArgs,propose:false});assert.equal(partial.rounds[0].status,'partial');
   assert.equal(partial.rounds[0].unpaid.length,1);const alicePaid=await s.balanceOf(alice);assert.ok(alicePaid>0n);
   await send('unblock-recipient',s.setBlocked(bob,false));
+  // A recipient that just failed is retried only after its backoff (60s after the first failure).
+  await provider.send('evm_increaseTime',[61]);await provider.send('evm_mine',[]);
   const retry=await runKeeper({...keeperArgs,propose:false});assert.equal(retry.rounds[0].status,'closed');
   assert.equal(await s.balanceOf(alice),alicePaid);assert.equal(await s.balanceOf(bob),BigInt(record.plan.payouts[bob.toLowerCase()]));
   const repeat=await runKeeper({...keeperArgs,propose:false});assert.equal(repeat.transactions.length,0);
   assert.equal(await distributor.totalReserved(),0n);
+  await provider.send('evm_increaseTime',[6*3600]); // the reviewed six-hour cadence: the keeper rejects off-cadence periods
   await provider.send('anvil_mine',[128]);const reconciliation=await calculate();
   assert.equal(reconciliation.state.plans[record.plan.roundId].settled,true);
   // --- A foreign root lands at our next round id (a stolen proposer key, or an operator working outside

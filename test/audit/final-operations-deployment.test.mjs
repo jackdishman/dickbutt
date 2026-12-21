@@ -59,7 +59,7 @@ function fixture(t){
   const run=async({wallet=Wallet.createRandom(),output=out,nonce=0}={})=>{
     const provider=new OfflineDeploymentProvider(config,observe,{output,nonce});
     // Wallet is ephemeral, unfunded, never used to sign anything.
-    try{return await main(['--execute','--config',configPath,'--params',paramsPath,'--out',output],
+    try{return await main(['--execute','--build-hash','0x'+'cd'.repeat(32),'--config',configPath,'--params',paramsPath,'--out',output],
       {BASE_RPC_URL:'http://offline.invalid',DEPLOYER_PRIVATE_KEY:wallet.privateKey},
       {providerFactory:()=>provider,buildLoader:()=>({artifacts:{DickbuttRewardsDistributor:{abi:[]}},buildHash:'0x'+'cd'.repeat(32)})});}
     finally{provider.destroy();}

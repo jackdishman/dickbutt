@@ -56,26 +56,33 @@ export const PARAMETERS = [
  * different mistakes and should not share a flag.
  */
 export function parseMainnetArgs(args) {
-  const o = { out: 'config/deployment-base-mainnet.json', force: false, resume: false, execute: false };
+  const o = { out: 'config/deployment-base-mainnet.json', force: false, resume: false, execute: false, retryFailed: [] };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--force') o.force = true;
     else if (arg === '--resume') o.resume = true;
     else if (arg === '--execute') o.execute = true;
     else if (arg === '--help') o.help = true;
-    else if (arg === '--params' || arg === '--out' || arg === '--config') {
+    else if (arg === '--retry-failed') {
+      const value = args[++i];
+      if (!value || value.startsWith('--')) throw Error('missing value for --retry-failed');
+      o.retryFailed.push(value);
+    }
+    else if (arg === '--params' || arg === '--out' || arg === '--config' || arg === '--build-hash') {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw Error(`missing value for ${arg}`);
-      o[arg.slice(2)] = value;
+      if (arg === '--build-hash') o.buildHash = value; else o[arg.slice(2)] = value;
     } else throw Error(`unknown deploy option: ${arg.startsWith('--') ? arg : 'positional argument'}`);
   }
   if (o.help) return o;
   if (!o.params) throw Error('--params is required: production magnitudes are never defaulted');
   if (o.resume && !o.execute) throw Error('--resume continues a real deployment and requires --execute');
+  if (o.retryFailed.length && !o.resume) throw Error('--retry-failed replaces a reverted attempt and requires --resume');
   return o;
 }
 
 const THIRTY_DAYS = 30 * 86400;
+export const MAX_BATCH_SIZE = 200;
 
 /** Reject a parameter file before it reaches a constructor that would accept it permanently. */
 export function validateParams(params = {}) {
@@ -95,6 +102,9 @@ export function validateParams(params = {}) {
   if (errors.length) return errors;
 
   if (params.batchSize < 1) errors.push('params.batchSize must be at least 1');
+  // 200 recipients per batch is the largest size whose conservative gas envelope (about 13.55M in the
+  // 3,000-holder fork) fits Base's 16,777,216 per-transaction cap; 256 reached about 17.34M.
+  if (params.batchSize > MAX_BATCH_SIZE) errors.push(`params.batchSize must be at most ${MAX_BATCH_SIZE}: larger batches can exceed Base's per-transaction gas cap`);
   if (params.dickbuttDeployBlock < 1) errors.push('params.dickbuttDeployBlock must be at least 1');
   if (params.chunkSize < 1) errors.push('params.chunkSize must be at least 1');
   // Mirrors the constructors' own requires, so an invalid interval fails here rather than halfway

@@ -25,6 +25,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+// Load .env into the console itself so allowlisted values (RPC URLs, and a write command's own
+// role key) can be forwarded; children run with DOTENV_CONFIG_PATH=/dev/null.
+import 'dotenv/config';
 import { loadState, resolveFlow, readDoc, saveOverrides, readJson, updateConfigField, EDITABLE_FIELDS, OVERRIDES_FILE } from './state.js';
 import { applyOverride } from './readiness.js';
 import { describeCommands, resolveCommand } from './commands.js';
@@ -68,9 +71,17 @@ export class Runs {
     this.entries.set(id, entry);
     this.order.push(id);
     while (this.order.length > this.limit) {
-      const oldest = this.entries.get(this.order.shift());
+      // Only finished runs are evicted. Killing the oldest entry could terminate a command that is
+      // signing or has just broadcast, stranding its signer lock or recovery state.
+      const index = this.order.findIndex(id => this.entries.get(id)?.status !== 'running');
+      if (index < 0) {
+        this.order.pop();
+        this.entries.delete(id);
+        throw Object.assign(Error('all console run slots are active; wait for a running command to finish'), { statusCode: 429 });
+      }
+      const [oldestId] = this.order.splice(index, 1);
+      const oldest = this.entries.get(oldestId);
       if (oldest) {
-        oldest.child?.kill('SIGTERM');
         // Tell anyone still watching, or their stream hangs open on a run that no longer exists.
         for (const listener of oldest.listeners) listener({ type: 'end', status: 'stopped', exitCode: null, signal: 'evicted' });
         this.entries.delete(oldest.id);
@@ -121,18 +132,48 @@ async function readBody(request, limit = 64 * 1024) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-export function createServer({ token, allowExecute = false, root = ROOT, runs = new Runs(), port = 4319 } = {}) {
-  const origin = `http://127.0.0.1:${port}`;
+/** The URL authority for a loopback host: IPv6 literals are bracketed. */
+export const hostAuthority = host => (host.includes(':') ? `[${host}]` : host);
+
+/**
+ * Environment for a console child. Read-only and local commands never receive a signing key, and
+ * write commands receive only the key of the role that command signs with. `.env` is disabled for
+ * children (DOTENV_CONFIG_PATH=/dev/null) so a shared .env cannot reintroduce other roles' keys;
+ * the console forwards only the allowlisted values it can see itself.
+ */
+const BASE_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TERM', 'CI',
+  'RPC_URL', 'BASE_RPC_URL', 'RPC_IPV4_ONLY', 'FORGE_BIN', 'CALCULATOR_DATA_DIR', 'KEEPER_PERIOD_POLICY', 'KEEPER_STATE_DIR',
+  'npm_config_cache', 'npm_config_prefix', 'NO_COLOR'];
+export const COMMAND_SECRETS = {
+  'deploy-sepolia': ['DEPLOYER_PRIVATE_KEY'],
+  'floor-execute': ['OPS_PRIVATE_KEY'],
+  'fees-execute': ['KEEPER_PRIVATE_KEY'],
+  'keeper-propose': ['PROPOSER_PRIVATE_KEY', 'OWNER_PRIVATE_KEY'],
+  'keeper-execute': ['KEEPER_PRIVATE_KEY'],
+};
+export function childEnvironment(command, env = process.env, extra = {}) {
+  const child = {};
+  for (const name of [...BASE_ENV, ...(command.kind === 'write' ? COMMAND_SECRETS[command.id] ?? [] : [])]) {
+    if (env[name] !== undefined) child[name] = env[name];
+  }
+  return { ...child, ...extra, DOTENV_CONFIG_PATH: '/dev/null', FORCE_COLOR: '0' };
+}
+
+export function createServer({ token, allowExecute = false, root = ROOT, runs = new Runs(), port = 4319, host = '127.0.0.1' } = {}) {
+  const origin = `http://${hostAuthority(host)}:${port}`;
+  const ownOrigins = new Set([origin, `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://[::1]:${port}`]);
 
   /**
    * A cross-site page cannot read this server's responses (no CORS headers), but it can still send
    * requests, so the browser-supplied provenance headers are checked before anything else runs.
    */
   const sameSite = request => {
-    const host = (request.headers.host ?? '').split(':')[0];
+    let host;
+    try { host = new URL(`http://${request.headers.host ?? ''}`).hostname.replace(/^\[(.*)\]$/, '$1'); }
+    catch { return false; }
     if (!LOOPBACK.has(host)) return false;
     const sent = request.headers.origin;
-    if (sent && sent !== origin && sent !== `http://localhost:${port}`) return false;
+    if (sent && !ownOrigins.has(sent)) return false;
     const site = request.headers['sec-fetch-site'];
     return !site || site === 'same-origin' || site === 'none';
   };
@@ -147,8 +188,12 @@ export function createServer({ token, allowExecute = false, root = ROOT, runs = 
   };
 
   const server = http.createServer(async (request, response) => {
-    const url = new URL(request.url, origin);
     try {
+      let url;
+      // A malformed request target such as "//" makes URL parsing throw. Parse inside the try so
+      // it becomes a 400 instead of an unhandled rejection that stops the console.
+      try { url = new URL(request.url, origin); }
+      catch { return json(response, 400, { error: 'malformed request URL' }); }
       // The shell page is served unauthenticated so the browser can bootstrap; it contains no data.
       if (url.pathname === '/' && request.method === 'GET') {
         const html = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
@@ -212,9 +257,14 @@ export function createServer({ token, allowExecute = false, root = ROOT, runs = 
       if (url.pathname === '/api/run' && request.method === 'POST') {
         const body = await readBody(request);
         const { command, argv, env } = resolveCommand(body.id, { inputs: body.inputs ?? {}, allowWrite: allowExecute, confirm: body.confirm ?? null, root });
-        const entry = runs.create(command, argv);
+        let entry;
+        try { entry = runs.create(command, argv); }
+        catch (error) {
+          if (error.statusCode === 429) return json(response, 429, { error: error.message });
+          throw error;
+        }
         // No shell: argv goes to the binary verbatim, so nothing in it can be reinterpreted.
-        const child = spawn(argv[0], argv.slice(1), { cwd: root, shell: false, env: { ...process.env, ...env, FORCE_COLOR: '0' } });
+        const child = spawn(argv[0], argv.slice(1), { cwd: root, shell: false, env: childEnvironment(command, process.env, env) });
         entry.child = child;
         child.stdout.on('data', chunk => runs.append(entry, 'out', chunk.toString()));
         child.stderr.on('data', chunk => runs.append(entry, 'err', chunk.toString()));
@@ -253,7 +303,8 @@ export function createServer({ token, allowExecute = false, root = ROOT, runs = 
 
       return json(response, 404, { error: 'no such endpoint' });
     } catch (error) {
-      return json(response, 400, { error: error.message });
+      if (!response.headersSent) return json(response, 400, { error: error.message });
+      return response.end();
     }
   });
   return server;
@@ -272,7 +323,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (options.help) console.log(USAGE);
   else {
     const token = crypto.randomBytes(24).toString('base64url');
-    const server = createServer({ token, allowExecute: options.allowExecute, port: options.port });
+    const server = createServer({ token, allowExecute: options.allowExecute, port: options.port, host: options.host });
     // A second console on the same port would otherwise die with an unhandled 'error' event and a
     // stack trace, which reads like a bug rather than "it is already running".
     server.on('error', error => {
@@ -282,7 +333,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       process.exitCode = 1;
     });
     server.listen(options.port, options.host, () => {
-      const url = `http://127.0.0.1:${options.port}/?token=${token}`;
+      const url = `http://${hostAuthority(options.host)}:${options.port}/?token=${token}`;
       console.log(`\n  DICKBUTT console  ${options.allowExecute ? 'EXECUTE ENABLED — transaction-signing commands are available' : 'read-only'}`);
       console.log(`  ${url}\n`);
       if (options.open) spawn('open', [url], { stdio: 'ignore', detached: true }).unref();

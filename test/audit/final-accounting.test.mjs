@@ -13,6 +13,7 @@ import {runKeeper,acquireExecutionLock} from '../../keeper/engine.js';
 
 const address=n=>'0x'+BigInt(n).toString(16).padStart(40,'0');
 const block=n=>({number:n,hash:'0x'+BigInt(n).toString(16).padStart(64,'0'),timestamp:n*10});
+const periodPolicy=f=>({version:1,chainId:'31337',distributor:f.args.config.distributor,periodSeconds:21600,toleranceSeconds:3600,bootstrapBlock:10,firstPeriodBlock:null});
 const emptyRound=()=>[ZeroHash,0n,0n,false,false];
 
 function simulation(t,seed=1776n){
@@ -93,7 +94,7 @@ test('Final accounting: 120 funding/transfer/payment/cancellation periods conser
  assert.ok(calculated>70);assert.ok(pending>0);
  const rows=new Journal(f.args.dir).entries();
  assert.equal(rows.length,calculated+1);
- const verified=await verifyPayoutHistory({...f.args,rows});
+ const verified=await verifyPayoutHistory({...f.args,rows,periodPolicy:periodPolicy(f)});
  assert.equal(verified.periods,rows.length);
  assert.ok(Object.values(f.rounds).some(r=>r.closed&&r.distributed<r.total),'partial close/cancel occurred');
  assert.ok(Object.values(f.rounds).some(r=>r.distributed===r.total),'fully delivered rounds occurred');
@@ -143,7 +144,7 @@ test('Final keeper nonce: pending work that appeared after an earlier check bloc
  };
  const keeperArgs={dir:f.args.dir,config:f.args.config,provider,distributor:d,signerAddress:signer,
   execute:true,propose:true,proposeOnly:true,
-  verifyHistory:async()=>verifyPayoutHistory({...f.args,rows:new Journal(f.args.dir).entries()})};
+  verifyHistory:async()=>verifyPayoutHistory({...f.args,rows:new Journal(f.args.dir).entries(),periodPolicy:periodPolicy(f)})};
  await assert.rejects(runKeeper(keeperArgs),/signer has pending transactions/);
  assert.equal(sends,0,'no broadcast while an earlier transaction is unresolved');
  assert.equal(fs.existsSync(path.join(f.args.dir,'.writer-lock')),false,'journal lock was not stranded');

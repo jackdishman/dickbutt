@@ -30,6 +30,8 @@ export function validateRoles(roles = {}, { deployer } = {}) {
   if (same(roles.keeper, roles.owner)) errors.push('keeper must not be the owner: the floor bot refuses an owner key that is also a keeper');
   if (same(roles.keeper, roles.proposer)) errors.push('keeper and proposer must be separate keys on separate hosts');
   if (same(roles.keeper, roles.guardian)) errors.push('keeper must not be the guardian');
+  // One key that both commits roots and holds the guardian veto/pause removes the guardian's independence.
+  if (same(roles.proposer, roles.guardian)) errors.push('proposer and guardian must be separate keys: one key must not both propose rounds and control the guardian response');
   if (deployer && same(roles.keeper, deployer)) errors.push('keeper must not be the deploying key');
   // The ops key is the executor's floor setter. The contract refuses a keeper as floor setter, so
   // catch it here before a deployment transaction reverts halfway through role wiring.
