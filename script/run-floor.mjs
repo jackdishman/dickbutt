@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { ethers } from 'ethers';
 import { runFloorRefresh } from '../operations/floor.js';
 import { closeProvider, createRpcProvider } from '../operations/provider.js';
+import { registerLockRelease, installSignalCleanup } from '../operations/shutdown.js';
 
 const USAGE = `Usage: npm run floor -- --config deployment.json [--execute] [--monitor] [--force]
                     [--lifetime-hours 20] [--refresh-before-hours 8] [--warn-before-hours 4]
@@ -57,10 +58,11 @@ function acquireFloorLock(chainId, address) {
   try { fs.mkdirSync(location, { mode: 0o700 }); }
   catch { throw Error(`floor lock exists: ${location}; verify its owner and pending transactions before manual recovery`); }
   fs.writeFileSync(path.join(location, 'owner.json'), JSON.stringify({ pid: process.pid, host: os.hostname(), started: new Date().toISOString() }), { mode: 0o600 });
-  return () => fs.rmSync(location, { recursive: true });
+  return registerLockRelease(() => fs.rmSync(location, { recursive: true, force: true }));
 }
 
 export async function main(args = process.argv.slice(2), env = process.env) {
+  installSignalCleanup();
   const o = parseFloorArgs(args);
   if (o.help) { console.log(USAGE); return; }
   if (!env.RPC_URL) throw Error('RPC_URL is required');

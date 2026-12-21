@@ -74,3 +74,11 @@ const report = await runKeeper({
 The six-hour calculator job leaves at most one unproposed plan. The separate minute `propose-pending` job retries that plan after `nextProposalAllowedAt`, using only the proposer key. It does not open another earnings period.
 
 When eligible accrued rewards exceed the contract round cap, the calculator pays a proportional instalment using the exact capped budget, distributes raw-unit rounding remainders deterministically, and retains every unpaid unit. Existing successful uncapped records retain their original ordering for hash-chain replay. The payout threshold tests accrued eligibility; the instalment itself may be smaller. This policy requires the same reviewed calculator version on proposer and independent keeper hosts.
+
+## Reviewed period boundaries and keeper-owned state
+
+`--period-policy <file>` (or `KEEPER_PERIOD_POLICY`) is required. See `config/keeper-periods.example.json`. The policy pins the chain, distributor, cadence (`periodSeconds`, default 21600), `toleranceSeconds` (less than half the cadence) and either `bootstrapBlock` or `firstPeriodBlock`. The first journal record must end at the pinned block and match the pinned bootstrap choice; bootstrap is refused on any later record. Every later boundary must fall within tolerance of anchor + k * periodSeconds for a strictly increasing whole k, so a proposer host cannot choose short or off-schedule windows. Missed runs are allowed because k may skip values.
+
+`--state-dir <dir>` (or `KEEPER_STATE_DIR`, default `~/.dickbutt-keeper/<chainId>-<distributor>`) holds hash-sealed keeper-owned files: the verified-period checkpoint used for incremental replay, closed-round results, and per-recipient payment failure counts. Never sync this directory from the proposer host. A failed integrity check stops the run.
+
+Payment failures back off exponentially (60s, doubling, capped at six hours). After 5 consecutive failures the recipient is quarantined, a `payment-quarantined` event is emitted and the CLI exits 2 for a human. Closing and recrediting a quarantined recipient is a separate reviewed operation and is not automated. Delete the recipient's entry in `payment-failures.json` to retry it after review.

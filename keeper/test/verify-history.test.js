@@ -19,10 +19,11 @@ async function fixture(t){
  const rewardTokenFactory=()=>({decimals:async()=>8});
  const args={dir,provider,token,distributor,config,rewardTokenFactory};
  await runCalculator({...args,bootstrap:true});tip=20;await runCalculator(args);
- return {...args,rows:new Journal(dir).entries(),setTip:n=>tip=n,events};
+ const periodPolicy={version:1,chainId:'31337',distributor:b,periodSeconds:100,toleranceSeconds:10,bootstrapBlock:10,firstPeriodBlock:null};
+ return {...args,periodPolicy,rows:new Journal(dir).entries(),setTip:n=>tip=n,events};
 }
 test('independent replay accepts valid bootstrap and holder payout periods',async t=>{
- const f=await fixture(t);assert.deepEqual(await verifyPayoutHistory(f),{periods:2,finalizedThrough:20});
+ const f=await fixture(t);assert.deepEqual(await verifyPayoutHistory(f),{periods:2,replayed:2,cached:0,finalizedThrough:20});
 });
 test('consistent arithmetic and a rebuilt root cannot pay a wallet absent from chain history',async t=>{
  const f=await fixture(t),r=f.rows[1].record,payouts={[c]:r.plan.total};

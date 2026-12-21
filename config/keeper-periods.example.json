@@ -1,0 +1,10 @@
+{
+  "_comment": "Keeper-reviewed period policy for npm run keeper -- --period-policy <this file>. Copy it, fill the addresses and boundary block, and review it on the keeper host. It is never taken from the proposer host. Exactly one of bootstrapBlock (the journal starts with --bootstrap) or firstPeriodBlock (no bootstrap) is pinned.",
+  "version": 1,
+  "chainId": "84532",
+  "distributor": "0x0000000000000000000000000000000000000000",
+  "periodSeconds": 21600,
+  "toleranceSeconds": 3600,
+  "bootstrapBlock": null,
+  "firstPeriodBlock": null
+}

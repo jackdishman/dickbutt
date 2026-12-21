@@ -23,7 +23,11 @@ import {
 import { inspectRewardPool, rewardsPoolKind, aerodromeHarvesterName } from '../operations/aerodrome.js';
 import { closeProvider, createRpcProvider } from '../operations/provider.js';
 import { loadDeploymentBuild, verifyResumeBuild, hashDeploymentInputs } from '../operations/deployment-build.js';
+import { cleanBuildDeployment, requireReviewedBuildHash } from '../operations/clean-build.js';
 import { acquireDeploymentLocks, requireSettledDeployer } from '../operations/deployment-lock.js';
+import { signDeployment, signCall, broadcastSigned, reconcileAttempt } from '../operations/deployment-ledger.js';
+import { criticalSection } from '../operations/shutdown.js';
+import { installSignalCleanup } from '../operations/shutdown.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = relative => JSON.parse(fs.readFileSync(path.resolve(ROOT, relative), 'utf8'));
@@ -50,9 +54,10 @@ const CODE_REQUIRED = [
 ];
 
 export async function main(args = process.argv.slice(2), env = process.env,
-  { providerFactory = createRpcProvider, buildLoader = loadDeploymentBuild } = {}) {
+  { providerFactory = createRpcProvider, buildLoader = cleanBuildDeployment } = {}) {
   const o = parseMainnetArgs(args);
   if (o.help) { console.log(USAGE); return; }
+  installSignalCleanup();
 
   const config = read(o.config ?? 'config/base-mainnet.json');
   const params = JSON.parse(fs.readFileSync(path.resolve(o.params), 'utf8'));
@@ -166,12 +171,28 @@ export async function main(args = process.argv.slice(2), env = process.env,
     progress.buildHash = buildHash;
     progress.inputHash = inputHash;
     const json = value => JSON.stringify(value, (_k, v) => typeof v === 'bigint' ? v.toString() : v);
-    const record = () => { fs.writeFileSync(`${partial}.tmp`, JSON.stringify(progress, null, 2)); fs.renameSync(`${partial}.tmp`, partial); };
+    const record = () => {
+      const fd = fs.openSync(`${partial}.tmp`, 'w', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify(progress, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.renameSync(`${partial}.tmp`, partial);
+      const dirFd = fs.openSync(path.dirname(partial), 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    };
+    progress.failedActions ??= {};
+    // Consume an explicit --retry-failed <label> once, archiving the reverted attempt.
+    const takeRetry = label => {
+      const index = o.retryFailed.indexOf(label);
+      if (index < 0) return false;
+      o.retryFailed.splice(index, 1);
+      return true;
+    };
     // Binding the plan to the partial file means a resume cannot quietly continue with different
     // constructor arguments than the run it is resuming.
     const planHash = ethers.keccak256(ethers.toUtf8Bytes(json(plan)));
     if (o.resume && progress.planHash !== planHash) throw Error('deployment plan changed or was not recorded during recovery; inspect the partial deployment');
     progress.planHash = planHash; record();
+    // Required before the first signature; earlier recovery and lock checks keep their own diagnostics.
+    requireReviewedBuildHash(o.buildHash, buildHash, { execute: true });
 
     const artifact = name => artifacts[name];
     const live = { deployer: deployer.address };
@@ -184,28 +205,44 @@ export async function main(args = process.argv.slice(2), env = process.env,
       const a = artifact(step.name);
       const args_ = step.args.map(resolve);
       const key = ethers.keccak256(ethers.toUtf8Bytes(json([index++, step.name, args_])));
-      const saved = progress.deployments[key];
+      let saved = progress.deployments[key];
+      const label = `deploy:${step.name}`;
+      if (saved?.hash && takeRetry(label)) {
+        const receipt = await provider.getTransactionReceipt(saved.hash);
+        if (!receipt || Number(receipt.status) !== 0) throw Error(`--retry-failed ${label} requires a mined, reverted receipt for ${saved.hash}`);
+        (progress.failedActions[label] ??= []).push({ ...saved, archivedAt: new Date().toISOString() });
+        delete progress.deployments[key]; record();
+        saved = undefined;
+      }
       if (saved) {
         if (saved.hash) {
-          const receipt = await provider.waitForTransaction(saved.hash, 1, 300000);
-          if (!receipt || Number(receipt.status) !== 1) throw Error(`unresolved or failed deployment ${step.name}: ${saved.hash}`);
+          const outcome = await reconcileAttempt(provider, deployer.address, saved, `deployment ${step.name}`);
+          const receipt = outcome.receipt ?? await provider.waitForTransaction(saved.hash, 1, 300000);
+          if (!receipt) throw Error(`unresolved deployment ${step.name}: ${saved.hash}`);
+          if (Number(receipt.status) !== 1) throw Error(`deployment ${step.name} reverted: ${saved.hash}; inspect it, then pass --resume --retry-failed ${label} to deploy it again`);
         }
         if ((await provider.getCode(saved.address)) === '0x') throw Error(`resume contract missing: ${step.name}`);
         live[step.name] = saved.address;
         console.log(JSON.stringify({ type: 'resumed', name: step.name, address: saved.address }));
         continue;
       }
-      const contract = await new ethers.ContractFactory(a.abi, a.bytecode.object, deployer).deploy(...args_);
-      progress.deployments[key] = { name: step.name, address: contract.target, hash: contract.deploymentTransaction().hash };
-      record();
-      await contract.deploymentTransaction().wait(3);
+      // Sign locally and persist nonce, hash, signed bytes and predicted address before broadcasting.
+      const attempt = await criticalSection(async () => {
+        const prepared = await signDeployment(deployer, step.name, a, args_);
+        progress.deployments[key] = { name: step.name, ...prepared };
+        record();
+        await broadcastSigned(provider, prepared.signed);
+        return prepared;
+      });
+      const deployedReceipt = await provider.waitForTransaction(attempt.hash, 3, 300000);
+      if (deployedReceipt && Number(deployedReceipt.status) !== 1) throw Error(`deployment ${step.name} reverted: ${attempt.hash}; inspect it, then pass --resume --retry-failed ${label} to deploy it again`);
       let visible = false;
-      for (let attempt = 0; attempt < 8; attempt++) {
-        if ((await provider.getCode(contract.target)) !== '0x') { visible = true; break; }
+      for (let tries = 0; tries < 8; tries++) {
+        if ((await provider.getCode(attempt.address)) !== '0x') { visible = true; break; }
         await new Promise(r => setTimeout(r, 3000));
       }
       if (!visible) throw Error(`confirmed deployment not yet readable: ${step.name}; resume once the RPC catches up`);
-      live[step.name] = await contract.getAddress();
+      live[step.name] = ethers.getAddress(attempt.address);
       console.log(JSON.stringify({ type: 'deployed', name: step.name, address: live[step.name] }));
     }
 
@@ -227,20 +264,40 @@ export async function main(args = process.argv.slice(2), env = process.env,
 
     const abiOf = name => artifact(name).abi;
     const send = async ({ label, contract, method, args: callArgs }) => {
-      if (!progress.actions[label]) {
-        const instance = new ethers.Contract(live[contract], abiOf(contract), deployer);
-        const tx = await instance[method](...callArgs.map(resolve));
-        progress.actions[label] = tx.hash; record();
+      const entry = () => {
+        const value = progress.actions[label];
+        return typeof value === 'string' ? { hash: value } : value; // older ledgers stored the bare hash
+      };
+      let saved = entry();
+      if (saved && takeRetry(label)) {
+        const receipt = await provider.getTransactionReceipt(saved.hash);
+        if (!receipt || Number(receipt.status) !== 0) throw Error(`--retry-failed ${label} requires a mined, reverted receipt for ${saved.hash}`);
+        (progress.failedActions[label] ??= []).push({ ...saved, archivedAt: new Date().toISOString() });
+        delete progress.actions[label]; record();
+        saved = undefined;
       }
-      const receipt = await provider.waitForTransaction(progress.actions[label], 2, 300000);
-      if (!receipt) throw Error(`unresolved configuration ${label}: ${progress.actions[label]}`);
-      if (Number(receipt.status) !== 1) throw Error(`${label} failed: ${receipt.hash}`);
+      if (!saved) {
+        const instance = new ethers.Contract(live[contract], abiOf(contract), deployer);
+        saved = await criticalSection(async () => {
+          const prepared = await signCall(deployer, instance, method, callArgs.map(resolve));
+          progress.actions[label] = prepared; record();
+          await broadcastSigned(provider, prepared.signed);
+          return prepared;
+        });
+      } else {
+        const outcome = await reconcileAttempt(provider, deployer.address, saved, `configuration ${label}`);
+        if (outcome.rebroadcast) console.log(JSON.stringify({ type: 'rebroadcast', action: label, hash: saved.hash }));
+      }
+      const receipt = await provider.waitForTransaction(saved.hash, 2, 300000);
+      if (!receipt) throw Error(`unresolved configuration ${label}: ${saved.hash}`);
+      if (Number(receipt.status) !== 1) throw Error(`${label} failed: ${receipt.hash}; inspect it, then pass --resume --retry-failed ${label} to submit a replacement`);
       console.log(JSON.stringify({ type: 'configured', action: label, hash: receipt.hash }));
     };
     for (const action of plan.actions) await send(action);
     // Last, and only after every role is wired: once ownership is pending the deployer can still
     // fix a mistake, but the multisig accepting is the point of no return.
     for (const handoff of plan.handoffs) await send(handoff);
+    if (o.retryFailed.length) throw Error(`--retry-failed named labels with no reverted recorded attempt: ${o.retryFailed.join(", ")}`);
 
     const roles = { ...config.deployment, ops: config.deployment.floorSetter };
     const manifest = buildManifest({

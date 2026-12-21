@@ -5,6 +5,8 @@ import { ethers } from 'ethers';
 import { Journal, hash, stringify } from '../calculator/journal.js';
 import { buildPlan, normalize } from '../calculator/core.js';
 import { verifyPayoutHistory } from './verify-history.js';
+import { registerLockRelease, criticalSection } from '../operations/shutdown.js';
+import { openKeeperState, failureDecision, recordPaymentFailures, clearPaymentFailures } from './state.js';
 
 export const KEEPER_ABI = [
  'function rewardToken() view returns(address)',
@@ -48,7 +50,7 @@ export function acquireExecutionLock(chainId, address, {waitMs=0,pollMs=2000}={}
   }
  }
  fs.writeFileSync(path.join(location,'owner.json'),stringify({pid:process.pid,host:os.hostname(),started:new Date().toISOString()}),{mode:0o600});
- return ()=>fs.rmSync(location,{recursive:true});
+ return registerLockRelease(()=>fs.rmSync(location,{recursive:true,force:true}));
 }
 
 function verifyPlan(record, config) {
@@ -86,7 +88,7 @@ async function inspect(distributor,plan) {
 
 /** Consume authentic calculator Journal records; all transaction dependencies are injected. */
 export async function runKeeper({dir,provider,distributor,config,execute=false,propose=false,proposeOnly=false,signerAddress,
- ownerDistributor=distributor,ownerAddress=signerAddress,confirmations=1,lockWaitSeconds=0,onEvent=()=>{},verifyHistory=verifyPayoutHistory}) {
+ ownerDistributor=distributor,ownerAddress=signerAddress,confirmations=1,lockWaitSeconds=0,onEvent=()=>{},verifyHistory=verifyPayoutHistory,periodPolicy=null,stateDir=null}) {
  // proposeOnly lets the proposer bot run without the keeper key on its host. It commits roots and
  // stops; activation is permissionless and payment belongs to the keeper.
  if (proposeOnly&&!propose) throw Error('proposeOnly requires propose');
@@ -99,7 +101,38 @@ export async function runKeeper({dir,provider,distributor,config,execute=false,p
  const locks=[],journal=new Journal(dir);
  const result={mode:execute?'execute':'dry-run',chainId,rounds:[],transactions:[]};
  const emit=event=>onEvent({...event,chainId});
+ const keeperState=stateDir?openKeeperState(stateDir):null;
+  // Closed rounds never change again, so their result is cached in keeper-owned state and the
+ // per-recipient paid() reads are skipped on later runs. The cache is keyed by the plan root.
+ const closedCache=keeperState?(keeperState.read('closed-rounds.json')??{}):null;
+ let closedCacheDirty=false;
+ const failures=keeperState?(keeperState.read('payment-failures.json')??{}):null;
+ let failuresDirty=false;
+ const readRows=()=>new Journal(dir).entries();
+ const checkIdentity=async rows=>{
+  if (!rows.length) throw Error('no calculator journal records');
+  const expectedHash=hash(config), rewardToken=normalize(await distributor.rewardToken());
+  const plans=[],seen=new Set();
+  for (const {record} of rows) {
+   if (record.version!==1 || hash(record.config)!==expectedHash || record.configHash!==expectedHash || record.state.configHash!==expectedHash) throw Error('journal configuration identity mismatch');
+   if (normalize(record.rewardToken)!==rewardToken) throw Error('journal reward token mismatch');
+   const block=await provider.getBlock(record.block.number);
+   if (!block || block.hash!==record.block.hash) throw Error('journal snapshot hash changed');
+   const plan=verifyPlan(record,config);
+   if (plan) { if(seen.has(plan.roundId))throw Error('duplicate journal plan round id');seen.add(plan.roundId);plans.push(plan); }
+  }
+  return plans;
+ };
  try {
+  // Proposer-host journal copies are untrusted calculation results. Recompute their
+  // eligibility, balances and payouts independently before approving any mutation.
+  // This read-only replay runs before the signer lock is taken so a long verification never
+  // blocks the fee cycle that shares the keeper key. The journal is re-read under the locks
+  // below, and any change forces verification again while holding them.
+  let rows=readRows();
+  let plans=await checkIdentity(rows);
+  let verifiedRows=rows;
+  result.historyVerification=await verifyHistory({rows,config,provider,periodPolicy,state:keeperState});
   if (execute) {
    const signingAddresses=[...new Set([signerAddress,...(propose?[ownerAddress]:[])].map(normalize))].sort();
    for (const address of signingAddresses) locks.push(acquireExecutionLock(chainId,address,{waitMs:lockWaitSeconds*1000}));
@@ -113,21 +146,12 @@ export async function runKeeper({dir,provider,distributor,config,execute=false,p
    }
   }
   journal.lock();
-  const rows=journal.entries();
-  if (!rows.length) throw Error('no calculator journal records');
-  const expectedHash=hash(config), rewardToken=normalize(await distributor.rewardToken());
-  const plans=[],seen=new Set();
-  for (const {record} of rows) {
-   if (record.version!==1 || hash(record.config)!==expectedHash || record.configHash!==expectedHash || record.state.configHash!==expectedHash) throw Error('journal configuration identity mismatch');
-   if (normalize(record.rewardToken)!==rewardToken) throw Error('journal reward token mismatch');
-   const block=await provider.getBlock(record.block.number);
-   if (!block || block.hash!==record.block.hash) throw Error('journal snapshot hash changed');
-   const plan=verifyPlan(record,config);
-   if (plan) { if(seen.has(plan.roundId))throw Error('duplicate journal plan round id');seen.add(plan.roundId);plans.push(plan); }
+  rows=journal.entries();
+  if (rows.length!==verifiedRows.length || rows.some((row,index)=>row.hash!==verifiedRows[index].hash)) {
+   plans=await checkIdentity(rows);
+   verifiedRows=rows;
+   result.historyVerification=await verifyHistory({rows,config,provider,periodPolicy,state:keeperState});
   }
-  // Proposer-host journal copies are untrusted calculation results. Recompute their
-  // eligibility, balances and payouts independently before approving any mutation.
-  result.historyVerification=await verifyHistory({rows,config,provider});
   // Check every commitment before the first mutation, including older closed rounds.
   for (const plan of plans) await inspect(distributor,plan);
   if (execute && propose && normalize(await ownerDistributor.getAddress())!==normalize(config.distributor)) throw Error('owner distributor does not match config');
@@ -140,12 +164,15 @@ export async function runKeeper({dir,provider,distributor,config,execute=false,p
    emit({type:'recovered-transaction',hash:pending.hash,status:Number(receipt.status)});
   }
   async function send(action,roundId,submit) {
-   const tx=await submit();
-   const markerFd=fs.openSync(marker,'wx',0o600);
-   try { fs.writeFileSync(markerFd,stringify({chainId,distributor:config.distributor,action,roundId,hash:tx.hash}));fs.fsyncSync(markerFd); }
-   finally { fs.closeSync(markerFd); }
-   const dirFd=fs.openSync(journal.dir,'r');
-   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+   const tx=await criticalSection(async()=>{
+    const sent=await submit();
+    const markerFd=fs.openSync(marker,'wx',0o600);
+    try { fs.writeFileSync(markerFd,stringify({chainId,distributor:config.distributor,action,roundId,hash:sent.hash}));fs.fsyncSync(markerFd); }
+    finally { fs.closeSync(markerFd); }
+    const dirFd=fs.openSync(journal.dir,'r');
+    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    return sent;
+   });
    emit({type:'transaction-submitted',action,roundId,hash:tx.hash});
    let receipt;
    try { receipt=await tx.wait(confirmations); }
@@ -200,8 +227,16 @@ export async function runKeeper({dir,provider,distributor,config,execute=false,p
     state=await inspect(distributor,plan);
    }
    if (proposeOnly) {report.status=state.closed?'closed':state.active?'distribution-ready':'proposal-required';continue;}
+   if (state.closed) {
+    const cached=closedCache?.[plan.roundId];
+    if (cached && cached.root===plan.root.toLowerCase() && cached.total===String(plan.total) && cached.distributed===state.distributed.toString()) report.unpaid=[...cached.unpaid];
+    else {
+     report.unpaid=await unpaid(plan);
+     if (closedCache) { closedCache[plan.roundId]={root:plan.root.toLowerCase(),total:String(plan.total),distributed:state.distributed.toString(),unpaid:[...report.unpaid]}; closedCacheDirty=true; }
+    }
+    report.status=report.unpaid.length?'closed-unpaid':'closed';continue;
+   }
    report.unpaid=await unpaid(plan);
-   if (state.closed) {report.status=report.unpaid.length?'closed-unpaid':'closed';continue;}
    if (!state.active) throw Error('round failed to activate');
    if (!execute) {report.status=report.unpaid.length?'distribution-ready':'close-ready';continue;}
    if (report.unpaid.length && !await distributor.isKeeper(signerAddress)) throw Error('signer is not an approved keeper');
@@ -210,20 +245,46 @@ export async function runKeeper({dir,provider,distributor,config,execute=false,p
     state=await inspect(distributor,plan);
     if (!state.active) break;
     const flags=await Promise.all(batch.accounts.map(account=>distributor.paid(plan.roundId,account)));
-    const indices=flags.flatMap((paid,index)=>paid?[]:[index]);
+    const unpaidIndices=flags.flatMap((paid,index)=>paid?[]:[index]);
+    // Recipients that keep failing are retried with exponential backoff and quarantined after the
+    // alert limit, so one account the reward token always rejects cannot burn gas every minute.
+    let indices=unpaidIndices;
+    if (failures) {
+     const nowSeconds=Number((await provider.getBlock('latest')).timestamp);
+     indices=unpaidIndices.filter(i=>{
+      const decision=failureDecision(failures[plan.roundId+':'+normalize(batch.accounts[i])],nowSeconds);
+      if (decision.quarantined) (report.quarantined??=[]).push(normalize(batch.accounts[i]));
+      else if (decision.backoff) (report.deferred??=[]).push(normalize(batch.accounts[i]));
+      return decision.retry;
+     });
+    }
     if (!indices.length) continue;
     const receipt=await send('batch',plan.roundId,()=>distributor.distributeBatch(plan.roundId,indices.map(i=>batch.accounts[i]),indices.map(i=>batch.amounts[i]),indices.map(i=>batch.proofs[i])));
+    const failedNow=[];
     for (const log of receipt.logs) {
      if (normalize(log.address)!==normalize(config.distributor)) continue;
      let event;try{event=distributor.interface.parseLog(log);}catch{continue;}
      if (event?.name==='PaymentFailed'&&String(event.args.roundId)===plan.roundId) {
       const failure={account:normalize(event.args.account),amount:event.args.amount.toString()};
-      report.failed.push(failure);emit({type:'payment-failed',roundId:plan.roundId,...failure});
+      report.failed.push(failure);failedNow.push(failure.account);emit({type:'payment-failed',roundId:plan.roundId,...failure});
      }
+    }
+    if (failures) {
+     const submitted=indices.map(i=>normalize(batch.accounts[i]));
+     const nowSeconds=Number((await provider.getBlock('latest')).timestamp);
+     clearPaymentFailures(failures,plan.roundId,submitted.filter(account=>!failedNow.includes(account)));
+     for (const alert of recordPaymentFailures(failures,plan.roundId,failedNow,nowSeconds)) {
+      emit({type:'payment-quarantined',...alert,action:'recipient repeatedly rejected payment; review before any close-and-recredit'});
+     }
+     failuresDirty=true;
     }
    }
    report.unpaid=await unpaid(plan);
    state=await inspect(distributor,plan);
+   if (report.quarantined?.length) {
+    report.quarantined=[...new Set(report.quarantined)].filter(account=>report.unpaid.includes(account));
+    if (report.quarantined.length) emit({type:'payment-quarantined',roundId:plan.roundId,accounts:report.quarantined});
+   }
    if (state.closed) report.status=report.unpaid.length?'closed-unpaid':'closed';
    else if (!report.unpaid.length && state.distributed===BigInt(plan.total)) {
     await send('close',plan.roundId,()=>distributor.closeRound(plan.roundId));
@@ -235,6 +296,8 @@ export async function runKeeper({dir,provider,distributor,config,execute=false,p
   emit({type:'keeper-complete',rounds:result.rounds});
   return result;
  } finally {
+  if (keeperState && closedCacheDirty) keeperState.write('closed-rounds.json',closedCache);
+  if (keeperState && failuresDirty) keeperState.write('payment-failures.json',failures);
   journal.unlock();
   for (const release of locks.reverse()) release();
  }

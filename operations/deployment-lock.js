@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { registerLockRelease } from './shutdown.js';
 
 /** Single writer for both the recovery ledger and its deploying signer on this host. */
 export function acquireDeploymentLocks(output, chainId, address) {
@@ -23,7 +24,7 @@ export function acquireDeploymentLocks(output, chainId, address) {
       owned.push(location);
       fs.writeFileSync(path.join(location,'owner.json'),JSON.stringify({pid:process.pid,host:os.hostname(),chainId:String(chainId),signer:address,output:canonical,started:new Date().toISOString()}),{mode:0o600,flag:'wx'});
     }
-    return release;
+    return registerLockRelease(release);
   } catch (error) { release(); throw error; }
 }
 
